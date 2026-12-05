@@ -16,6 +16,7 @@ import {
   getFirestore,
   collection,
   doc,
+  getDoc,
   setDoc,
   updateDoc,
   addDoc,
@@ -67,25 +68,76 @@ import {
 // FIREBASE INITIALIZATION (Environment-safe, Single-File Mandate)
 // ============================================================================
 
-const firebaseConfig =
-  typeof __firebase_config !== 'undefined'
-    ? JSON.parse(__firebase_config)
-    : {
-        apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
-        authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
-        projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
-        storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
-        messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
-        appId: import.meta.env.VITE_FIREBASE_APP_ID,
-      };
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const db = getFirestore(app);
+const resolveFirebaseConfig = () => {
+  if (typeof __firebase_config !== 'undefined' && __firebase_config) {
+    try {
+      return typeof __firebase_config === 'string'
+        ? JSON.parse(__firebase_config)
+        : __firebase_config;
+    } catch {
+      return {};
+    }
+  }
+  return {
+    apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
+    authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN,
+    projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID,
+    storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET,
+    messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID,
+    appId: import.meta.env.VITE_FIREBASE_APP_ID,
+  };
+};
+
+const isPlaceholderValue = (val) =>
+  !val || typeof val !== 'string' || val.trim() === '' || val.trim().startsWith('your_');
+
+const firebaseConfig = resolveFirebaseConfig();
+const missingFirebaseKeys = [
+  ['VITE_FIREBASE_API_KEY', firebaseConfig?.apiKey],
+  ['VITE_FIREBASE_AUTH_DOMAIN', firebaseConfig?.authDomain],
+  ['VITE_FIREBASE_PROJECT_ID', firebaseConfig?.projectId],
+  ['VITE_FIREBASE_APP_ID', firebaseConfig?.appId],
+]
+  .filter(([, val]) => isPlaceholderValue(val))
+  .map(([key]) => key);
+
+const isFirebaseConfigured =
+  !isPlaceholderValue(firebaseConfig?.apiKey) && !isPlaceholderValue(firebaseConfig?.projectId);
+
+let app = null;
+let auth = null;
+let db = null;
+let firebaseInitError = '';
+
+if (isFirebaseConfigured) {
+  try {
+    app = initializeApp(firebaseConfig);
+    auth = getAuth(app);
+    db = getFirestore(app);
+  } catch (err) {
+    firebaseInitError = err?.message || 'Failed to initialize Firebase client.';
+  }
+}
+
 const appId = typeof __app_id !== 'undefined' ? __app_id : 'aquaconnect-universal';
 
 // RULE 1: Strict public data collection & document helpers
 const pubCol = (name) => collection(db, 'artifacts', appId, 'public', 'data', name);
 const pubDoc = (name, id) => doc(db, 'artifacts', appId, 'public', 'data', name, id);
+
+// Collision-safe sequence and random ID helpers
+const getNextSequenceId = (items, prefix, startBase) => {
+  const maxNum = items.reduce((max, item) => {
+    const match = String(item?.id || '').match(/-(\d+)$/);
+    if (!match) return max;
+    const num = Number(match[1]);
+    return Number.isFinite(num) && num > max ? num : max;
+  }, startBase - 1);
+  return `${prefix}${maxNum + 1}`;
+};
+
+const getUniqueSuffix = () =>
+  `${Date.now().toString().slice(-6)}${Math.floor(100 + Math.random() * 900)}`;
 
 // ============================================================================
 // UNIVERSAL WHITE-LABEL PRESETS & CONSTANTS
@@ -337,7 +389,8 @@ const computeFeeBreakdown = (config, category, pipeDiameter, floors = 1) => {
       : fs.meter15mm;
   const roadRestoration = fs.roadRestoration;
   const processing = fs.processingFee;
-  const floorSurcharge = Math.max(0, Number(floors) - 1) * Math.round(fs.processingFee * 0.6);
+  const floorCount = Number.isFinite(Number(floors)) ? Number(floors) : 1;
+  const floorSurcharge = Math.max(0, floorCount - 1) * Math.round(fs.processingFee * 0.6);
   const total = securityDeposit + meterCost + roadRestoration + processing + floorSurcharge;
   return { securityDeposit, meterCost, roadRestoration, processing, floorSurcharge, total };
 };
@@ -347,7 +400,7 @@ const calculateSlabBill = (usage, category = 'Domestic', config = DEFAULT_AUTHOR
   const fs = config?.feeSchedule || DEFAULT_AUTHORITY_CONFIG.feeSchedule;
   const unit = config?.volumeUnit || 'kL';
   const cur = CURRENCIES[config?.currency || 'INR']?.symbol || '₹';
-  const vol = Math.max(0, Number(usage));
+  const vol = Math.max(0, Number(usage) || 0);
 
   if (category === 'Commercial' || category === 'Industrial') {
     const rate = category === 'Commercial' ? fs.slabRate2 * 1.3 : fs.slabRate3 * 1.4;
@@ -840,7 +893,7 @@ const ConsumptionChart = ({ data, meterSerial, volumeUnit = 'm³' }) => {
 
             return (
               <g
-                key={item.month}
+                key={`${item.month}-${idx}`}
                 onMouseEnter={() => setHoveredIdx(idx)}
                 onMouseLeave={() => setHoveredIdx(null)}
                 className="cursor-pointer"
@@ -1049,16 +1102,19 @@ function AuthGate({ authorityConfig, onAuthSuccess }) {
     try {
       const provider = new GoogleAuthProvider();
       const cred = await signInWithPopup(auth, provider);
+      const userRef = pubDoc('users', cred.user.uid);
+      const existingSnap = await getDoc(userRef);
+      const existingRole = existingSnap.exists() ? existingSnap.data()?.role : null;
       const profile = {
         uid: cred.user.uid,
-        displayName: cred.user.displayName || 'Civic User',
-        email: cred.user.email || 'user@aquaconnect.gov',
-        role: 'citizen',
-        district: authorityConfig.districts[0],
+        displayName: cred.user.displayName || existingSnap.data()?.displayName || 'Civic User',
+        email: cred.user.email || existingSnap.data()?.email || 'user@aquaconnect.gov',
+        role: existingRole || 'citizen',
+        district: existingSnap.data()?.district || authorityConfig.districts[0],
         isDemo: false,
-        createdAt: serverTimestamp(),
+        ...(existingSnap.exists() ? {} : { createdAt: serverTimestamp() }),
       };
-      await setDoc(pubDoc('users', cred.user.uid), profile, { merge: true });
+      await setDoc(userRef, profile, { merge: true });
       onAuthSuccess(profile);
     } catch (err) {
       setError(err?.message?.replace('Firebase: ', '') || 'Google Sign-In failed.');
@@ -1319,10 +1375,12 @@ function AuthGate({ authorityConfig, onAuthSuccess }) {
 
 export default function App() {
   // Auth & User Profile State
-  const [authReady, setAuthReady] = useState(false);
+  const [authReady, setAuthReady] = useState(!auth);
   const [user, setUser] = useState(null);
   const [userProfile, setUserProfile] = useState(null);
   const [activePortal, setActivePortal] = useState('citizen'); // 'citizen' | 'officer'
+  const portalRoleSyncedUidRef = useRef(null);
+  const stripeReconciledRef = useRef(false);
 
   // Real-Time Firestore Collections
   const [authorityConfig, setAuthorityConfig] = useState(DEFAULT_AUTHORITY_CONFIG);
@@ -1376,19 +1434,24 @@ export default function App() {
 
   // 1. Firebase Auth State Listener
   useEffect(() => {
+    if (!auth) {
+      setAuthReady(true);
+      return undefined;
+    }
     const unsubscribe = onAuthStateChanged(auth, (fbUser) => {
       setUser(fbUser);
       setAuthReady(true);
       if (!fbUser) {
         setUserProfile(null);
+        portalRoleSyncedUidRef.current = null;
       }
     });
     return () => unsubscribe();
   }, []);
 
-  // 2. Real-Time Firestore Subscriptions (Guarded by `if (!user) return;`)
+  // 2. Real-Time Firestore Subscriptions (Guarded by `if (!user || !db) return;`)
   useEffect(() => {
-    if (!user) return;
+    if (!user || !db) return;
 
     setSyncStatus('connecting');
     setDbError('');
@@ -1419,7 +1482,10 @@ export default function App() {
         if (snap.exists()) {
           const data = snap.data();
           setUserProfile(data);
-          setActivePortal((prev) => (data.isDemo ? prev : data.role || 'citizen'));
+          if (!data.isDemo && portalRoleSyncedUidRef.current !== user.uid) {
+            portalRoleSyncedUidRef.current = user.uid;
+            setActivePortal(data.role || 'citizen');
+          }
         } else {
           const fallback = {
             uid: user.uid,
@@ -1540,13 +1606,18 @@ export default function App() {
 
   // 3. Reconcile Stripe Checkout Return URL Parameters (?payment_status=success&session_id=...&ref=...)
   useEffect(() => {
-    if (!user) return;
+    if (!user || syncStatus !== 'connected' || stripeReconciledRef.current) return;
     const params = new URLSearchParams(window.location.search);
     if (params.get('payment_status') === 'success' && params.get('ref')) {
+      stripeReconciledRef.current = true;
       const refId = params.get('ref');
       const sessionId = params.get('session_id') || `cs_${Date.now()}`;
       const payType = params.get('type') === 'fee' ? 'fee' : 'bill';
-      const amount = Number(params.get('amount') || 0);
+      const parsedAmount = Number(params.get('amount'));
+      const amount = Number.isFinite(parsedAmount) ? parsedAmount : 0;
+
+      const cleanUrl = `${window.location.origin}${window.location.pathname.replace(/\/$/, '') || '/'}`;
+      window.history.replaceState({}, document.title, cleanUrl);
 
       handleCompletePayment({
         type: payType,
@@ -1556,12 +1627,11 @@ export default function App() {
         gateway: 'stripe',
         gatewayPaymentId: sessionId,
         settlementStatus: 'Verified · Settled',
+      }).catch((err) => {
+        setDbError(err?.message || 'Failed to record Stripe Checkout payment.');
       });
-
-      const cleanUrl = window.location.origin + window.location.pathname;
-      window.history.replaceState({}, document.title, cleanUrl);
     }
-  }, [user]);
+  }, [user, syncStatus]);
 
   // Audit Log Helper
   const logAudit = async (action, targetId, details) => {
@@ -1595,7 +1665,7 @@ export default function App() {
     settlementStatus = 'Verified · Settled',
   }) => {
     if (!user) return;
-    const txId = `TXN-${Date.now().toString().slice(-8)}`;
+    const txId = `TXN-${getUniqueSuffix()}`;
     const txRef = gatewayPaymentId || utrReference || `TXN-${Math.floor(100000000 + Math.random() * 899999999)}`;
     const paidAt = new Date().toLocaleString('en-GB', {
       day: '2-digit',
@@ -1777,7 +1847,7 @@ export default function App() {
   // 1. Citizen submits new connection application
   const handleCreateApplication = async (form) => {
     if (!user) return;
-    const id = `WC-2026-${101 + applications.length}`;
+    const id = getNextSequenceId(applications, `WC-${new Date().getFullYear()}-`, 101);
     const fee = computeFeeBreakdown(authorityConfig, form.category, form.pipeDiameter, form.floors).total;
     const nowStr = new Date().toLocaleDateString('en-GB', {
       day: '2-digit',
@@ -1834,7 +1904,8 @@ export default function App() {
     if (newRead <= prevRead) return;
 
     const usage = Number((newRead - prevRead).toFixed(1));
-    const billId = `BILL-2026-${Math.floor(8900 + Math.random() * 999)}`;
+    const currentMonth = new Date().toLocaleString('en-US', { month: 'short' });
+    const billId = `BILL-${new Date().getFullYear()}-${getUniqueSuffix()}`;
 
     const newBill = {
       id: billId,
@@ -1844,7 +1915,7 @@ export default function App() {
       meterSerial: meter.id,
       district: meter.district,
       category: meter.category,
-      billingPeriod: 'Self-Read Cycle (Dec 2026)',
+      billingPeriod: `Self-Read Cycle (${currentMonth} ${new Date().getFullYear()})`,
       previousReading: prevRead,
       currentReading: newRead,
       usageVol: usage,
@@ -1856,7 +1927,7 @@ export default function App() {
       createdAtMs: Date.now(),
     };
 
-    const nextHistory = [...(meter.history || []).slice(-5), { month: 'Dec', vol: usage }];
+    const nextHistory = [...(meter.history || []).slice(-5), { month: currentMonth, vol: usage }];
     await updateDoc(pubDoc('meters', meter.id), { lastReading: newRead, history: nextHistory });
     await setDoc(pubDoc('bills', billId), newBill);
     await logAudit('SELF_METER_READ', meter.id, `Logged ${newRead} ${authorityConfig.volumeUnit} (+${usage}). Generated ${billId}.`);
@@ -1866,7 +1937,7 @@ export default function App() {
   // 4. Citizen reports grievance
   const handleCreateGrievance = async (form) => {
     if (!user) return;
-    const id = `GRV-2026-${201 + grievances.length}`;
+    const id = getNextSequenceId(grievances, `GRV-${new Date().getFullYear()}-`, 201);
     const newTicket = {
       id,
       applicantUid: user.uid,
@@ -1955,7 +2026,7 @@ export default function App() {
       category: app.category,
       status: 'Active',
       lastReading: initRead,
-      history: [{ month: 'Dec', vol: 0 }],
+      history: [{ month: new Date().toLocaleString('en-US', { month: 'short' }), vol: 0 }],
     });
 
     await logAudit('METER_ACTIVATED', app.id, `Commissioned meter ${serial} (initial: ${initRead}).`);
@@ -1979,7 +2050,8 @@ export default function App() {
     const prevRead = Number(meter.lastReading || 0);
     const nextRead = Number(newReading);
     const usage = Number((nextRead - prevRead).toFixed(1));
-    const billId = `BILL-2026-${Math.floor(9000 + Math.random() * 999)}`;
+    const currentMonth = new Date().toLocaleString('en-US', { month: 'short' });
+    const billId = `BILL-${new Date().getFullYear()}-${getUniqueSuffix()}`;
 
     const newBill = {
       id: billId,
@@ -1989,7 +2061,7 @@ export default function App() {
       meterSerial: meter.id,
       district: meter.district,
       category: meter.category,
-      billingPeriod: 'Officer Audit Cycle (Dec 2026)',
+      billingPeriod: `Officer Audit Cycle (${currentMonth} ${new Date().getFullYear()})`,
       previousReading: prevRead,
       currentReading: nextRead,
       usageVol: usage,
@@ -2001,7 +2073,7 @@ export default function App() {
       createdAtMs: Date.now(),
     };
 
-    const nextHistory = [...(meter.history || []).slice(-5), { month: 'Dec', vol: usage }];
+    const nextHistory = [...(meter.history || []).slice(-5), { month: currentMonth, vol: usage }];
     await updateDoc(pubDoc('meters', meter.id), { lastReading: nextRead, history: nextHistory });
     await setDoc(pubDoc('bills', billId), newBill);
     await logAudit('AUDIT_BILL_GENERATED', billId, `Meter ${meter.id} audited at ${nextRead} ${authorityConfig.volumeUnit}.`);
@@ -2017,8 +2089,61 @@ export default function App() {
   };
 
   // ==========================================================================
-  // RENDER AUTH LOADING OR AUTH GATE
+  // RENDER MISSING CONFIG, AUTH LOADING OR AUTH GATE
   // ==========================================================================
+
+  if (!isFirebaseConfigured || firebaseInitError || !auth || !db) {
+    return (
+      <div className="min-h-screen bg-[#F6F5F1] text-[#1C242B] flex flex-col">
+        <header className="h-14 bg-white border-b border-[#DCD9D0] px-5 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <CivicEmblem />
+            <div className="flex items-center gap-2">
+              <span className="font-bold text-[15px] tracking-[-0.025em]">AquaConnect</span>
+              <span className="text-[#DCD9D0]">|</span>
+              <span className="text-xs font-medium text-[#5A6570]">{authorityConfig.agencyName}</span>
+            </div>
+          </div>
+          <span className="font-mono text-[11px] text-[#991B1B] bg-[#FDECEC] px-2.5 py-1 rounded border border-[#F4C2C2]">
+            Firebase Config Missing
+          </span>
+        </header>
+        <div className="flex-1 flex items-center justify-center p-4 sm:p-8">
+          <div className="w-full max-w-xl bg-white border border-[#DCD9D0] rounded-md p-6 sm:p-8 space-y-4">
+            <div className="space-y-1">
+              <p className="font-mono text-[11px] font-semibold uppercase tracking-wider text-[#0F5C6E]">
+                Environment Configuration Required
+              </p>
+              <h1 className="text-xl font-bold tracking-[-0.025em] text-[#1C242B]">
+                Connect Your Firebase Web App Credentials
+              </h1>
+            </div>
+            <p className="text-xs text-[#5A6570] leading-relaxed">
+              {firebaseInitError
+                ? firebaseInitError
+                : 'Firebase environment variables were not provided at build time. Configure your Firebase credentials in .env (locally) or in your deployment build environment and rebuild.'}
+            </p>
+            {missingFirebaseKeys.length > 0 && (
+              <div className="p-3.5 rounded bg-[#F6F5F1] border border-[#E6E4DC] space-y-1.5">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#5A6570]">
+                  Missing Required Variables
+                </p>
+                <ul className="font-mono text-xs text-[#991B1B] space-y-0.5">
+                  {missingFirebaseKeys.map((k) => (
+                    <li key={k}>{k}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <p className="text-[11px] text-[#5A6570]">
+              See <span className="font-mono font-semibold text-[#1C242B]">.env.example</span> in the repository for all six{' '}
+              <span className="font-mono">VITE_FIREBASE_*</span> variables.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (!authReady) {
     return (
@@ -2076,19 +2201,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#F6F5F1] text-[#1C242B] flex flex-col selection:bg-[#EBF4F6] selection:text-[#0F5C6E]">
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
-        body {
-          font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
-          background-color: #F6F5F1;
-          color: #1C242B;
-          -webkit-font-smoothing: antialiased;
-        }
-        .font-mono {
-          font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, monospace;
-        }
-      `}</style>
-
       {/* ====================================================================
           TOP UTILITY BAR (56px)
       ==================================================================== */}
@@ -2829,7 +2941,7 @@ function ApplyConnectionWizard({ config, onSubmit }) {
   const [form, setForm] = useState({
     applicantName: '',
     phone: '',
-    district: config.districts[0],
+    district: config.districts?.[0] || '',
     propertyTaxId: '',
     address: '',
     category: 'Domestic',
@@ -2842,6 +2954,12 @@ function ApplyConnectionWizard({ config, onSubmit }) {
     identityFile: 'Government_ID_Copy.pdf',
     sketchFile: 'Premises_Site_Sketch.pdf',
   });
+
+  useEffect(() => {
+    if (config.districts?.length && !config.districts.includes(form.district)) {
+      setForm((prev) => ({ ...prev, district: config.districts[0] }));
+    }
+  }, [config.districts, form.district]);
 
   const fee = useMemo(
     () => computeFeeBreakdown(config, form.category, form.pipeDiameter, form.floors),
@@ -2869,6 +2987,11 @@ function ApplyConnectionWizard({ config, onSubmit }) {
     setSubmitting(true);
     try {
       await onSubmit(form);
+    } catch (err) {
+      setErrors((prev) => ({
+        ...prev,
+        submit: err?.message || 'Could not submit application. Please try again.',
+      }));
     } finally {
       setSubmitting(false);
     }
@@ -2918,6 +3041,11 @@ function ApplyConnectionWizard({ config, onSubmit }) {
           onSubmit={handleFinalSubmit}
           className="lg:col-span-8 bg-white border border-[#DCD9D0] rounded-md p-6 space-y-5"
         >
+          {errors.submit && (
+            <div className="p-3 rounded bg-[#FDECEC] border border-[#F4C2C2] text-xs text-[#991B1B]">
+              {errors.submit}
+            </div>
+          )}
           {step === 1 && (
             <div className="space-y-4">
               <h2 className="text-base font-bold text-[#1C242B]">
@@ -3203,6 +3331,8 @@ function CitizenBilling({ config, meters, bills, onOpenPayment, onOpenReceipt, o
     try {
       await onSubmitSelfRead(activeMeter, newReading);
       setNewReading('');
+    } catch (err) {
+      setReadError(err?.message || 'Failed to record meter reading.');
     } finally {
       setBusy(false);
     }
@@ -3221,6 +3351,11 @@ function CitizenBilling({ config, meters, bills, onOpenPayment, onOpenReceipt, o
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div className="lg:col-span-8 space-y-5">
+          {bills.length === 0 && (
+            <div className="bg-white border border-[#DCD9D0] rounded-md p-8 text-center text-xs text-[#5A6570]">
+              No utility statements issued yet.
+            </div>
+          )}
           {bills.map((bill) => {
             const calc = calculateSlabBill(bill.usageVol, bill.category, config);
             return (
@@ -3389,12 +3524,18 @@ function CitizenGrievances({ config, grievances, onCreateGrievance }) {
   const [form, setForm] = useState({
     issueType: ISSUE_TYPES[0],
     priority: 'Normal',
-    district: config.districts[0],
+    district: config.districts?.[0] || '',
     landmark: '',
     description: '',
   });
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (config.districts?.length && !config.districts.includes(form.district)) {
+      setForm((prev) => ({ ...prev, district: config.districts[0] }));
+    }
+  }, [config.districts, form.district]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -3406,11 +3547,13 @@ function CitizenGrievances({ config, grievances, onCreateGrievance }) {
     setSubmitting(true);
     try {
       await onCreateGrievance(form);
-      setForm({
-        ...form,
+      setForm((prev) => ({
+        ...prev,
         landmark: '',
         description: '',
-      });
+      }));
+    } catch (err) {
+      setError(err?.message || 'Failed to submit service ticket.');
     } finally {
       setSubmitting(false);
     }
@@ -3522,6 +3665,11 @@ function CitizenGrievances({ config, grievances, onCreateGrievance }) {
           <h2 className="text-xs font-semibold uppercase tracking-wider text-[#5A6570]">
             Active & Historical Tickets ({grievances.length})
           </h2>
+          {grievances.length === 0 && (
+            <div className="bg-white border border-[#DCD9D0] rounded-md p-8 text-center text-xs text-[#5A6570]">
+              No service tickets logged yet.
+            </div>
+          )}
           {grievances.map((g) => (
             <div key={g.id} className="bg-white border border-[#DCD9D0] rounded-md p-4 space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3565,9 +3713,9 @@ function OfficerOperations({ config, applications, grievances, bills, onSelectAp
     const q = search.trim().toLowerCase();
     const matchQuery =
       !q ||
-      a.id.toLowerCase().includes(q) ||
-      a.applicantName.toLowerCase().includes(q) ||
-      a.district.toLowerCase().includes(q);
+      (a.id || '').toLowerCase().includes(q) ||
+      (a.applicantName || '').toLowerCase().includes(q) ||
+      (a.district || '').toLowerCase().includes(q);
     return matchStage && matchQuery;
   });
 
@@ -3715,6 +3863,8 @@ function OfficerPaymentsSettlement({ config, transactions, onSettle }) {
   const [rejectReasons, setRejectReasons] = useState({});
   const [busyId, setBusyId] = useState(null);
 
+  const [settleError, setSettleError] = useState('');
+
   const pendingList = transactions.filter((t) => t.status === 'Pending Verification');
   const settledList = transactions.filter((t) => t.status === 'Verified · Settled');
   const settledVolume = settledList.reduce((sum, t) => sum + Number(t.amount || 0), 0);
@@ -3722,9 +3872,12 @@ function OfficerPaymentsSettlement({ config, transactions, onSettle }) {
   const filtered = transactions.filter((t) => filter === 'All' || t.status === filter);
 
   const runSettle = async (tx, approve) => {
+    setSettleError('');
     setBusyId(tx.id);
     try {
       await onSettle(tx, approve, rejectReasons[tx.id] || '');
+    } catch (err) {
+      setSettleError(err?.message || 'Failed to update transaction settlement status.');
     } finally {
       setBusyId(null);
     }
@@ -3783,6 +3936,11 @@ function OfficerPaymentsSettlement({ config, transactions, onSettle }) {
       </div>
 
       {/* Transactions Ledger */}
+      {settleError && (
+        <div className="p-3 rounded bg-[#FDECEC] border border-[#F4C2C2] text-xs text-[#991B1B]">
+          {settleError}
+        </div>
+      )}
       <div className="space-y-3">
         {filtered.length === 0 ? (
           <div className="bg-white border border-[#DCD9D0] rounded-md p-10 text-center text-xs text-[#5A6570]">
@@ -3888,6 +4046,7 @@ function AuthoritySetup({ config, onSave, onSeedDatabase }) {
   const [saving, setSaving] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [backendModalOpen, setBackendModalOpen] = useState(false);
+  const [setupError, setSetupError] = useState('');
 
   useEffect(() => {
     setDraft(config);
@@ -3903,6 +4062,7 @@ function AuthoritySetup({ config, onSave, onSeedDatabase }) {
 
   const handleSave = async (e) => {
     e.preventDefault();
+    setSetupError('');
     setSaving(true);
     try {
       const cleanedDistricts = districtsText
@@ -3914,6 +4074,8 @@ function AuthoritySetup({ config, onSave, onSeedDatabase }) {
         districts: cleanedDistricts.length ? cleanedDistricts : config.districts,
         paymentConfig: payDraft,
       });
+    } catch (err) {
+      setSetupError(err?.message || 'Failed to save authority configuration.');
     } finally {
       setSaving(false);
     }
@@ -3934,9 +4096,12 @@ function AuthoritySetup({ config, onSave, onSeedDatabase }) {
           type="button"
           disabled={seeding}
           onClick={async () => {
+            setSetupError('');
             setSeeding(true);
             try {
               await onSeedDatabase();
+            } catch (err) {
+              setSetupError(err?.message || 'Failed to seed sample data.');
             } finally {
               setSeeding(false);
             }
@@ -3947,6 +4112,12 @@ function AuthoritySetup({ config, onSave, onSeedDatabase }) {
           Seed Sample Data
         </button>
       </div>
+
+      {setupError && (
+        <div className="p-3 rounded bg-[#FDECEC] border border-[#F4C2C2] text-xs text-[#991B1B]">
+          {setupError}
+        </div>
+      )}
 
       {/* One-Click Presets */}
       <div className="space-y-2">
@@ -4400,8 +4571,8 @@ exports.createStripeSession = async (req, res) => {
       },
       quantity: 1,
     }],
-    success_url: \`\${origin}/?payment_status=success&session_id={CHECKOUT_SESSION_ID}&ref=\${targetId}&type=\${type}&amount=\${amount}\`,
-    cancel_url: \`\${origin}/?payment_status=cancelled\`,
+    success_url: \`\${origin.replace(/\\/$/, '')}/?payment_status=success&session_id={CHECKOUT_SESSION_ID}&ref=\${targetId}&type=\${type}&amount=\${amount}\`,
+    cancel_url: \`\${origin.replace(/\\/$/, '')}/?payment_status=cancelled\`,
   });
   res.json({ sessionId: session.id, url: session.url });
 };`;
@@ -4465,6 +4636,16 @@ exports.createStripeSession = async (req, res) => {
 function OfficerGrievanceDispatch({ grievances, onUpdateGrievance }) {
   const [selectedCrews, setSelectedCrews] = useState({});
   const [notes, setNotes] = useState({});
+  const [dispatchError, setDispatchError] = useState('');
+
+  const updateTicket = async (id, updates) => {
+    setDispatchError('');
+    try {
+      await onUpdateGrievance(id, updates);
+    } catch (err) {
+      setDispatchError(err?.message || 'Failed to update grievance ticket.');
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -4477,7 +4658,18 @@ function OfficerGrievanceDispatch({ grievances, onUpdateGrievance }) {
         </h1>
       </div>
 
+      {dispatchError && (
+        <div className="p-3 rounded bg-[#FDECEC] border border-[#F4C2C2] text-xs text-[#991B1B]">
+          {dispatchError}
+        </div>
+      )}
+
       <div className="space-y-4">
+        {grievances.length === 0 && (
+          <div className="bg-white border border-[#DCD9D0] rounded-md p-8 text-center text-xs text-[#5A6570]">
+            No grievance tickets logged yet.
+          </div>
+        )}
         {grievances.map((g) => (
           <div key={g.id} className="bg-white border border-[#DCD9D0] rounded-md p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -4501,7 +4693,7 @@ function OfficerGrievanceDispatch({ grievances, onUpdateGrievance }) {
             {g.status !== 'Resolved' ? (
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-3 border-t border-[#E6E4DC]">
                 <select
-                  value={selectedCrews[g.id] ?? g.assignedCrew ?? FIELD_CREWS[0]}
+                  value={selectedCrews[g.id] || g.assignedCrew || FIELD_CREWS[0]}
                   onChange={(e) => setSelectedCrews({ ...selectedCrews, [g.id]: e.target.value })}
                   className="sm:col-span-4 px-3 py-2 rounded border border-[#DCD9D0] text-xs bg-white"
                 >
@@ -4521,7 +4713,7 @@ function OfficerGrievanceDispatch({ grievances, onUpdateGrievance }) {
                 <div className="sm:col-span-3 flex items-center gap-2">
                   <button
                     onClick={() =>
-                      onUpdateGrievance(g.id, {
+                      updateTicket(g.id, {
                         status: 'Dispatched',
                         assignedCrew: selectedCrews[g.id] || g.assignedCrew || FIELD_CREWS[0],
                         resolutionNotes: notes[g.id] ?? g.resolutionNotes ?? '',
@@ -4533,7 +4725,7 @@ function OfficerGrievanceDispatch({ grievances, onUpdateGrievance }) {
                   </button>
                   <button
                     onClick={() =>
-                      onUpdateGrievance(g.id, {
+                      updateTicket(g.id, {
                         status: 'Resolved',
                         assignedCrew: selectedCrews[g.id] || g.assignedCrew || FIELD_CREWS[0],
                         resolutionNotes:
@@ -4610,6 +4802,13 @@ function OfficerMeterRegistry({ config, meters, onOpenAuditModal }) {
                   </td>
                 </tr>
               ))}
+              {meters.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-4 py-8 text-center text-[#5A6570]">
+                    No active meters registered yet.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -4689,6 +4888,7 @@ function OfficerInspectionDrawer({
   const [meterSerial, setMeterSerial] = useState(`MTR-CV-${Math.floor(1000 + Math.random() * 8999)}`);
   const [initialReading, setInitialReading] = useState('0.0');
   const [busy, setBusy] = useState(false);
+  const [drawerError, setDrawerError] = useState('');
 
   useEffect(() => {
     setDocs(app.documents || {});
@@ -4704,6 +4904,9 @@ function OfficerInspectionDrawer({
     );
     setFee(app.connectionFee || 0);
     setRemarks(app.officerRemarks || '');
+    setMeterSerial(`MTR-CV-${Math.floor(1000 + Math.random() * 8999)}`);
+    setInitialReading('0.0');
+    setDrawerError('');
   }, [app]);
 
   const toggleDoc = (key) => {
@@ -4735,6 +4938,11 @@ function OfficerInspectionDrawer({
         </div>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-6">
+          {drawerError && (
+            <div className="p-3 rounded bg-[#FDECEC] border border-[#F4C2C2] text-xs text-[#991B1B]">
+              {drawerError}
+            </div>
+          )}
           <MilestoneStepper currentStatus={app.status} />
 
           {/* Applicant Summary */}
@@ -4790,9 +4998,12 @@ function OfficerInspectionDrawer({
               <button
                 disabled={!allDocsVerified || busy}
                 onClick={async () => {
+                  setDrawerError('');
                   setBusy(true);
                   try {
                     await onApproveDocs(app.id, docs, remarks);
+                  } catch (err) {
+                    setDrawerError(err?.message || 'Failed to approve documents.');
                   } finally {
                     setBusy(false);
                   }
@@ -4856,9 +5067,12 @@ function OfficerInspectionDrawer({
               <button
                 disabled={!inspection.gpsLat || busy}
                 onClick={async () => {
+                  setDrawerError('');
                   setBusy(true);
                   try {
                     await onPassFeasibility(app.id, inspection, fee, remarks);
+                  } catch (err) {
+                    setDrawerError(err?.message || 'Failed to record field inspection.');
                   } finally {
                     setBusy(false);
                   }
@@ -4921,9 +5135,12 @@ function OfficerInspectionDrawer({
               <button
                 disabled={!meterSerial.trim() || busy}
                 onClick={async () => {
+                  setDrawerError('');
                   setBusy(true);
                   try {
                     await onActivateMeter(app, meterSerial, initialReading);
+                  } catch (err) {
+                    setDrawerError(err?.message || 'Failed to activate water meter.');
                   } finally {
                     setBusy(false);
                   }
@@ -4981,12 +5198,10 @@ function PaymentModal({ config, payment, userProfile, onClose, onConfirm }) {
     setTimeout(() => setCopiedField(''), 1800);
   };
 
-  // Real NPCI UPI Deep Link & Scannable QR Code
+  // Real NPCI UPI Deep Link & Scannable QR Code (NPCI UPI standard uses INR)
   const upiUri = `upi://pay?pa=${encodeURIComponent(payCfg.upi.vpa)}&pn=${encodeURIComponent(
     payCfg.upi.payeeName || config.agencyName
-  )}&am=${Number(payment.amount).toFixed(2)}&cu=${encodeURIComponent(
-    config.currency === 'INR' ? 'INR' : 'INR'
-  )}&tn=${encodeURIComponent(payment.targetId)}${
+  )}&am=${Number(payment.amount).toFixed(2)}&cu=INR&tn=${encodeURIComponent(payment.targetId)}${
     payCfg.upi.merchantCode ? `&mc=${encodeURIComponent(payCfg.upi.merchantCode)}` : ''
   }`;
   const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=190x190&margin=6&data=${encodeURIComponent(
@@ -5090,7 +5305,7 @@ function PaymentModal({ config, payment, userProfile, onClose, onConfirm }) {
             targetId: payment.targetId,
             type: payment.type,
             title: payment.title,
-            origin: window.location.origin + window.location.pathname,
+            origin: window.location.origin + window.location.pathname.replace(/\/$/, ''),
           }),
         });
         const data = await res.json();
@@ -5140,6 +5355,8 @@ function PaymentModal({ config, payment, userProfile, onClose, onConfirm }) {
         )}`,
         settlementStatus: 'Verified · Settled',
       });
+    } catch (err) {
+      setError(err?.message || 'Failed to record sandbox payment.');
     } finally {
       setProcessing(false);
     }
@@ -5164,6 +5381,8 @@ function PaymentModal({ config, payment, userProfile, onClose, onConfirm }) {
         utrReference: utrInput.trim().toUpperCase(),
         settlementStatus: 'Pending Verification',
       });
+    } catch (err) {
+      setError(err?.message || 'Failed to submit UPI reference.');
     } finally {
       setProcessing(false);
     }
@@ -5189,6 +5408,8 @@ function PaymentModal({ config, payment, userProfile, onClose, onConfirm }) {
         transferDate: bankDateInput,
         settlementStatus: 'Pending Verification',
       });
+    } catch (err) {
+      setError(err?.message || 'Failed to submit bank transfer reference.');
     } finally {
       setProcessing(false);
     }
@@ -5564,9 +5785,12 @@ function AuditReadingModal({ config, meter, onClose, onSubmit }) {
       setError(`Audit reading must exceed previous reading (${prev.toFixed(1)} ${config.volumeUnit}).`);
       return;
     }
+    setError('');
     setBusy(true);
     try {
       await onSubmit(meter, reading);
+    } catch (err) {
+      setError(err?.message || 'Failed to record audit reading.');
     } finally {
       setBusy(false);
     }
